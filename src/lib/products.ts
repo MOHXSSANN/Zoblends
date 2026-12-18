@@ -5,7 +5,6 @@ export interface Product {
   desc: string
   image: string
   stock?: number
-  cost_price_cents?: number
 }
 
 export const PRODUCTS: Product[] = [

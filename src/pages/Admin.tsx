@@ -4,6 +4,7 @@ import { Navigate, Link } from 'react-router-dom'
 import { motion } from 'framer-motion'
 import { useAuth } from '../lib/AuthContext'
 import { supabase } from '../lib/supabase'
+import { cancelBooking, copyToSetmore, emailCustomer, getUncopied, syncBookings, type SavedBooking } from '../lib/bookingApi'
 import './Admin.css'
 
 const ADMIN_EMAILS = ['mo.hxssan360@gmail.com', 'zawadsamin@gmail.com']
@@ -31,8 +32,7 @@ interface AdminProduct {
 }
 interface BookingSettingsRow {
   id: number
-  day_start_min: number; regular_end_min: number; premium_start_min: number; late_night_end_min: number
-  buffer_min: number; max_per_day: number; booking_notice_min: number
+  regular_end_min: number; premium_start_min: number; max_per_day: number; booking_notice_min: number
 }
 
 const MONTH = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec']
@@ -67,6 +67,10 @@ export default function Admin() {
   const [selected, setSelected] = useState<Booking | null>(null)
   const [updating, setUpdating] = useState(false)
   const [search, setSearch]     = useState('')
+  const [statusError, setStatusError] = useState<string | null>(null)
+  const [uncopied, setUncopied] = useState<{ booking: SavedBooking; clash: boolean }[] | null>(null)
+  const [copying, setCopying]   = useState<string | null>(null)
+  const [copyError, setCopyError] = useState<string | null>(null)
 
   const isAdmin = !!user && ADMIN_EMAILS.includes(user.email ?? '')
 
@@ -76,7 +80,7 @@ export default function Admin() {
       supabase.from('bookings').select('*').order('starts_at', { ascending: true }),
       supabase.from('waitlist').select('*').order('created_at', { ascending: true }),
       supabase.from('shop_orders').select('*').order('created_at', { ascending: false }),
-      supabase.from('products').select('*').order('id'),
+      supabase.rpc('admin_products'),
       supabase.from('community_posts').select('*').order('created_at', { ascending: false }),
       supabase.from('booking_settings').select('*').eq('id', 1).single(),
     ]).then(([{ data: b }, { data: w }, { data: o }, { data: p }, { data: c }, { data: s }]) => {
@@ -88,7 +92,28 @@ export default function Admin() {
       setSettings((s as BookingSettingsRow) ?? null)
       setLoading(false)
     })
+    // Then pick up cancellations and moves made in Setmore
+    syncBookings().then(async changed => {
+      if (changed === 0) return
+      const { data } = await supabase.from('bookings').select('*').order('starts_at', { ascending: true })
+      if (data) setBookings(data as Booking[])
+    }, e => console.error('[setmore sync]', e))
   }, [isAdmin])
+
+  async function loadUncopied() {
+    setCopyError(null)
+    try { setUncopied(await getUncopied()) } catch (e) { setCopyError((e as Error).message) }
+  }
+
+  async function copyBooking(id: string) {
+    setCopying(id)
+    setCopyError(null)
+    try {
+      await copyToSetmore(id)
+      setUncopied(prev => prev?.filter(u => u.booking.id !== id) ?? null)
+    } catch (e) { setCopyError((e as Error).message) }
+    setCopying(null)
+  }
 
   function minToTimeInput(m: number): string {
     return `${String(Math.floor(m / 60)).padStart(2,'0')}:${String(m % 60).padStart(2,'0')}`
@@ -120,76 +145,25 @@ export default function Admin() {
 
   async function updateStatus(id: string, status: string) {
     setUpdating(true)
-    await supabase.from('bookings').update({ status }).eq('id', id)
-    const booking = bookings.find(b => b.id === id)
+    setStatusError(null)
+    try {
+      if (status === 'cancelled') await cancelBooking(id)
+      else {
+        const { error } = await supabase.from('bookings').update({ status }).eq('id', id)
+        if (error) throw error
+      }
+    } catch (e) {
+      setStatusError((e as Error).message)
+      setUpdating(false)
+      return
+    }
     setBookings(prev => prev.map(b => b.id === id ? { ...b, status } : b))
     if (selected?.id === id) setSelected(prev => prev ? { ...prev, status } : null)
     setUpdating(false)
 
-    if (!booking) return
-    const d = new Date(booking.starts_at)
-    const DAYS   = ['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday']
-    const MONTHS = ['January','February','March','April','May','June','July','August','September','October','November','December']
-    const dateStr = `${DAYS[d.getDay()]}, ${MONTHS[d.getMonth()]} ${d.getDate()}`
-    const h = d.getHours(), mn = d.getMinutes()
-    const ampm = h >= 12 ? 'PM' : 'AM'
-    const h12 = h > 12 ? h - 12 : h === 0 ? 12 : h
-    const timeStr = `${h12}:${mn === 0 ? '00' : String(mn).padStart(2,'0')} ${ampm}`
-    const isoDate = `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`
-
-    if (status === 'completed') {
-      fetch('/api/send-email', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          type: 'receipt-and-review',
-          to: booking.email,
-          name: booking.name,
-          service: booking.service_name,
-          date: dateStr,
-          time: timeStr,
-          price: booking.service_price,
-          confirmationNumber: booking.confirmation_number ?? '',
-        }),
-      }).catch(() => {})
-    }
-
-    if (status === 'no_show') {
-      fetch('/api/send-email', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          type: 'no-show-warning',
-          to: booking.email,
-          name: booking.name,
-          service: booking.service_name,
-          date: dateStr,
-          time: timeStr,
-        }),
-      }).catch(() => {})
-    }
-
-    if (status === 'cancelled') {
-      fetch('/api/send-email', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          type: 'booking-cancellation',
-          to: booking.email,
-          name: booking.name,
-          service: booking.service_name,
-          date: dateStr,
-          time: timeStr,
-          confirmationNumber: booking.confirmation_number ?? '',
-        }),
-      }).catch(() => {})
-
-      fetch('/api/notify-waitlist', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ date: isoDate }),
-      }).catch(() => {})
-    }
+    // Cancellations are emailed by the server
+    if (status === 'completed') emailCustomer(id, 'receipt-and-review').catch(() => {})
+    if (status === 'no_show')   emailCustomer(id, 'no-show-warning').catch(() => {})
   }
 
   async function dismissWaitlist(id: string) {
@@ -202,16 +176,7 @@ export default function Admin() {
     const toComplete = todayBookings.filter(b => b.status === 'confirmed')
     await Promise.all(toComplete.map(b => supabase.from('bookings').update({ status: 'completed' }).eq('id', b.id)))
     setBookings(prev => prev.map(b => toComplete.find(t => t.id === b.id) ? { ...b, status: 'completed' } : b))
-    toComplete.forEach(b => {
-      const d = new Date(b.starts_at)
-      const DAYS=['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday']
-      const MONTHS=['January','February','March','April','May','June','July','August','September','October','November','December']
-      fetch('/api/send-email', { method:'POST', headers:{'Content-Type':'application/json'},
-        body: JSON.stringify({ type:'receipt-and-review', to:b.email, name:b.name, service:b.service_name,
-          date:`${DAYS[d.getDay()]}, ${MONTHS[d.getMonth()]} ${d.getDate()}`,
-          time: fmtTime(b.starts_at), price:b.service_price, confirmationNumber:b.confirmation_number??'' }),
-      }).catch(()=>{})
-    })
+    toComplete.forEach(b => { emailCustomer(b.id, 'receipt-and-review').catch(() => {}) })
     setUpdating(false)
   }
 
@@ -707,16 +672,10 @@ const q = search.toLowerCase().trim()
             ) : (
               <>
                 <div className="admin__analytics-section">
-                  <div className="admin__analytics-title">Business Hours</div>
+                  <div className="admin__analytics-title">Late Night Fees</div>
+                  <p className="admin__settings-note">Opening hours, days off and breaks are set in Setmore.</p>
                   <div className="admin__settings-row">
-                    <label>Opens at</label>
-                    <input type="time" className="admin__settings-input"
-                      value={minToTimeInput(editSettings.day_start_min ?? settings.day_start_min)}
-                      onChange={e => setEditSettings(prev => ({ ...prev, day_start_min: timeInputToMin(e.target.value) }))}
-                    />
-                  </div>
-                  <div className="admin__settings-row">
-                    <label>Late night starts (regular hours end)</label>
+                    <label>Late night starts (+$15)</label>
                     <input type="time" className="admin__settings-input"
                       value={minToTimeInput(editSettings.regular_end_min ?? settings.regular_end_min)}
                       onChange={e => setEditSettings(prev => ({ ...prev, regular_end_min: timeInputToMin(e.target.value) }))}
@@ -729,24 +688,10 @@ const q = search.toLowerCase().trim()
                       onChange={e => setEditSettings(prev => ({ ...prev, premium_start_min: timeInputToMin(e.target.value) }))}
                     />
                   </div>
-                  <div className="admin__settings-row">
-                    <label>Closes at</label>
-                    <input type="time" className="admin__settings-input"
-                      value={minToTimeInput(editSettings.late_night_end_min ?? settings.late_night_end_min)}
-                      onChange={e => setEditSettings(prev => ({ ...prev, late_night_end_min: timeInputToMin(e.target.value) }))}
-                    />
-                  </div>
                 </div>
 
                 <div className="admin__analytics-section">
                   <div className="admin__analytics-title">Booking Rules</div>
-                  <div className="admin__settings-row">
-                    <label>Buffer between appointments (minutes)</label>
-                    <input type="number" min={0} className="admin__settings-input admin__settings-input--num"
-                      value={editSettings.buffer_min ?? settings.buffer_min}
-                      onChange={e => setEditSettings(prev => ({ ...prev, buffer_min: parseInt(e.target.value) || 0 }))}
-                    />
-                  </div>
                   <div className="admin__settings-row">
                     <label>Max bookings per day</label>
                     <input type="number" min={1} className="admin__settings-input admin__settings-input--num"
@@ -772,6 +717,28 @@ const q = search.toLowerCase().trim()
                   {savingSettings ? 'Saving…' : 'Save Changes'}
                 </button>
                 <p className="admin__settings-note">Changes apply immediately to the live booking page — no deploy needed.</p>
+
+                <div className="admin__analytics-section" style={{ marginTop: 32 }}>
+                  <div className="admin__analytics-title">Copy Bookings to Setmore</div>
+                  <p className="admin__settings-note">Upcoming website bookings that are not in Setmore yet. Check each one before copying.</p>
+                  {copyError && <p className="admin__settings-note" style={{ color:'#e05555' }}>{copyError}</p>}
+                  {uncopied === null ? (
+                    <button className="admin__export-btn" onClick={loadUncopied}>Show List</button>
+                  ) : uncopied.length === 0 ? (
+                    <p className="admin__settings-note">Everything is in Setmore.</p>
+                  ) : uncopied.map(({ booking: b, clash }) => (
+                    <div key={b.id} className="admin__settings-row">
+                      <label>{fmt(b.starts_at)} · {b.name} · {b.service_name}</label>
+                      {clash ? (
+                        <span style={{ color:'#e05555', fontSize:12 }}>Setmore already has a booking then. Check it there.</span>
+                      ) : (
+                        <button className="admin__export-btn" onClick={() => copyBooking(b.id)} disabled={copying !== null}>
+                          {copying === b.id ? 'Copying…' : 'Copy'}
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
               </>
             )}
           </div>
@@ -890,13 +857,14 @@ const q = search.toLowerCase().trim()
               </div>
             </div>
 
+            {statusError && <p style={{ color:'#e05555', fontSize:12 }}>{statusError}</p>}
             <div className="admin__panel-actions">
               {['confirmed','completed','no_show','cancelled'].map(s => (
                 <button
                   key={s}
                   className={`admin__panel-btn${selected.status===s?' admin__panel-btn--active':''}`}
                   onClick={() => updateStatus(selected.id, s)}
-                  disabled={updating || selected.status===s}
+                  disabled={updating || selected.status===s || (selected.status==='cancelled' && s==='confirmed')}
                 >
                   {s.replace('_',' ')}
                 </button>

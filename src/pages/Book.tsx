@@ -4,6 +4,7 @@ import { useLocation } from 'react-router-dom'
 import { motion, AnimatePresence } from 'framer-motion'
 import { useAuth } from '../lib/AuthContext'
 import { supabase } from '../lib/supabase'
+import { createBooking, type SavedBooking } from '../lib/bookingApi'
 import { BookDateTimePicker, type SlotFees } from '../components/ui/BookDateTimePicker'
 import './Page.css'
 import './Book.css'
@@ -38,6 +39,7 @@ export default function Book() {
   const [service, setService]       = useState<typeof SERVICES[0] | null>(null)
   const [date, setDate]             = useState<Date | null>(null)
   const [time, setTime]             = useState<string | null>(null)
+  const [startsAt, setStartsAt]     = useState<string | null>(null)
   const [pickerDate, setPickerDate] = useState<Date | undefined>()
   const [info, setInfo]             = useState<GuestInfo>({ name: '', email: '', phone: '', notes: '' })
   const [errors, setErrors]         = useState<Partial<GuestInfo>>({})
@@ -108,13 +110,6 @@ export default function Book() {
     setStep('confirm')
   }
 
-  function genConfirmationNumber() {
-    const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
-    let code = 'ZB'
-    for (let i = 0; i < 6; i++) code += chars[Math.floor(Math.random() * chars.length)]
-    return code
-  }
-
   const addonTotal = addons.reduce((sum, id) => {
     const a = ADDONS.find(x => x.id === id)
     return sum + (a?.price ?? 0)
@@ -126,100 +121,22 @@ export default function Book() {
     addonTotal
 
   async function handleSubmit() {
-    if (!service || !date || !time) return
+    if (!service || !date || !time || !startsAt) return
     setSubmitting(true)
     setSubmitError(null)
 
-    const [timePart, period] = time.split(' ')
-    const [h, m] = timePart.split(':').map(Number)
-    let hours = h
-    if (period === 'PM' && h !== 12) hours += 12
-    if (period === 'AM' && h === 12) hours = 0
-    const startsAt = new Date(date)
-    startsAt.setHours(hours, m, 0, 0)
-
-    const confNum = genConfirmationNumber()
-    const total   = totalPrice(service)
-    const effectivePrice = (fees.lateNightFee > 0 || addonTotal > 0)
-      ? `$${total}`
-      : service.price
-
-    const addonNames = addons.map(id => ADDONS.find(x => x.id === id)?.name).filter(Boolean).join(', ')
-
-    const { data: inserted, error } = await supabase.from('bookings').insert({
-      user_id:          user?.id ?? null,
-      name:             info.name,
-      email:            info.email,
-      phone:            info.phone,
-      service_id:       service.id,
-      service_name:     service.name,
-      service_price:    effectivePrice,
-      service_duration: service.duration,
-      starts_at:        startsAt.toISOString(),
-      status:           'confirmed',
-      confirmation_number: confNum,
-      notes:            info.notes.trim() || null,
-      late_night_fee:   fees.lateNightFee > 0,
-      last_minute_fee:  false,
-      addons:           addonNames || null,
-    }).select('id').single()
-
-    if (error) {
-      console.error('[booking insert error]', error)
-      setSubmitError(`Error: ${error.message || error.code || 'Something went wrong. Please try again.'}`)
+    let saved: SavedBooking
+    try {
+      saved = await createBooking({
+        serviceId: service.id, startsAt,
+        name: info.name, email: info.email, phone: info.phone, notes: info.notes, addons,
+      })
+    } catch (e) {
+      setSubmitError((e as Error).message)
       setSubmitting(false)
       return
     }
-
-    // Google Calendar sync (fire-and-forget)
-    if (inserted?.id) {
-      fetch('/api/google-calendar', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          action: 'create',
-          bookingId: inserted.id,
-          booking: {
-            service: service.name, name: info.name, email: info.email, phone: info.phone,
-            starts_at: startsAt.toISOString(), durationMin: service.durationMin,
-            price: effectivePrice, confirmationNumber: confNum,
-            addons: addonNames || null, notes: info.notes.trim() || null,
-          },
-        }),
-      }).catch(() => {})
-    }
-
-    fetch('/api/send-email', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        type: 'booking-confirmation',
-        to: info.email,
-        name: info.name,
-        service: service.name,
-        date: formatDate(date),
-        time,
-        duration: service.duration,
-        price: effectivePrice,
-        confirmationNumber: confNum,
-      }),
-    }).catch(() => {})
-
-    fetch('/api/send-email', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        type: 'admin-new-booking',
-        name: info.name,
-        service: service.name,
-        date: formatDate(date),
-        time,
-        phone: info.phone,
-        email: info.email,
-        confirmationNumber: confNum,
-      }),
-    }).catch(() => {})
-
-    setConfirmationNum(confNum)
+    setConfirmationNum(saved.confirmation_number)
     setStep('done')
     setSubmitting(false)
   }
@@ -334,8 +251,8 @@ export default function Book() {
                 <span className="book__chosen-meta">{service.duration} · {service.price}</span>
               </div>
               <BookDateTimePicker
-                durationMin={service.durationMin}
-                onConfirm={(d, t, f) => { setDate(d); setTime(t); setFees(f); setStep('details'); window.scrollTo({ top: 0, behavior: 'smooth' }) }}
+                serviceId={service.id}
+                onConfirm={(d, t, f, s) => { setDate(d); setTime(t); setFees(f); setStartsAt(s); setSubmitError(null); setStep('details'); window.scrollTo({ top: 0, behavior: 'smooth' }) }}
                 onDateChange={(d) => setPickerDate(d)}
               />
               {pickerDate && (

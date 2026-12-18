@@ -18,7 +18,7 @@ export default function Shop() {
   useEffect(() => {
     supabase
       .from('products')
-      .select('id, name, price_cents, cost_price_cents, stock, description, image_url')
+      .select('id, name, price_cents, stock, description, image_url')
       .eq('active', true)
       .order('id')
       .then(({ data }) => {
@@ -30,7 +30,6 @@ export default function Shop() {
           desc:             p.description ?? '',
           image:            p.image_url   ?? '',
           stock:            p.stock,
-          cost_price_cents: p.cost_price_cents,
         })))
       }, () => {})
   }, [])

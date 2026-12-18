@@ -38,7 +38,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       })
     } else {
       // Production: custom callback at zoblends.com so Google shows "zoblends.com"
+      const state = crypto.randomUUID()
+      document.cookie = `oauth_state=${state}; Path=/api/auth; Max-Age=600; Secure; SameSite=Lax`
       const params = new URLSearchParams({
+        state,
         client_id: '61668975940-m4hvb7gdpikv700qcu4c9r5bpcr5crg4.apps.googleusercontent.com',
         redirect_uri: `${import.meta.env.VITE_SITE_URL}/api/auth/google/callback`,
         response_type: 'code',

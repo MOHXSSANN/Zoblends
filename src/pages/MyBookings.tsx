@@ -4,25 +4,12 @@ import { Link, useNavigate } from 'react-router-dom'
 import { motion, AnimatePresence } from 'framer-motion'
 import { useAuth } from '../lib/AuthContext'
 import { supabase } from '../lib/supabase'
+import { cancelBooking, rescheduleBooking, syncBookings } from '../lib/bookingApi'
 import { BookDateTimePicker, type SlotFees } from '../components/ui/BookDateTimePicker'
 import './Page.css'
 import './MyBookings.css'
 
 const CANCEL_WINDOW_HRS = 6
-
-const BASE_PRICES: Record<string, number> = {
-  'Kids Cut': 30, 'Haircut': 40, 'Full Haircut + Beard': 45,
-  'Full Service': 50, 'Line Up / Clean Up': 25,
-}
-
-function genConfirmationNumber() {
-  return 'ZB' + Math.random().toString(36).slice(2, 7).toUpperCase()
-}
-
-function parseDurationMin(dur: string): number {
-  if (dur.includes('hr')) return Math.round(parseFloat(dur) * 60)
-  return parseInt(dur) || 30
-}
 
 interface Booking {
   id: string
@@ -80,157 +67,67 @@ export default function MyBookings() {
   const [confirmCancel, setConfirmCancel]     = useState(false)
   const [rescheduleTarget, setRescheduleTarget] = useState<Booking | null>(null)
   const [rescheduleSubmitting, setRescheduleSubmitting] = useState(false)
+  const [rescheduleError, setRescheduleError] = useState<string | null>(null)
   const [rescheduleConfirmed, setRescheduleConfirmed] = useState<{ date: string; time: string; confNum: string } | null>(null)
 
   useEffect(() => {
     if (!user) { setLoading(false); return }
-    supabase
+    const load = () => supabase
       .from('bookings')
       .select('*')
       .order('starts_at', { ascending: false })
       .then(({ data }) => { setBookings((data as Booking[]) ?? []); setLoading(false) })
+    load()
+    // Then pick up anything the shop changed in Setmore
+    syncBookings().then(changed => { if (changed > 0) load() }, () => {})
   }, [user])
-
-  function fireCalendarDelete(eventId: string | null | undefined) {
-    if (!eventId) return
-    fetch('/api/google-calendar', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ action: 'delete', eventId }),
-    }).catch(() => {})
-  }
-
-  function fireCalendarCreate(bookingId: string, b: {
-    service: string; name: string; email: string; phone: string
-    starts_at: string; durationMin: number; price: string
-    confirmationNumber?: string | null; addons?: string | null; notes?: string | null
-  }) {
-    fetch('/api/google-calendar', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ action: 'create', bookingId, booking: b }),
-    }).catch(() => {})
-  }
-
-  async function sendCancellationEmails(b: Booking) {
-    const d = new Date(b.starts_at)
-    const dateStr = `${DAY_NAMES[d.getDay()]}, ${MONTH_NAMES[d.getMonth()]} ${d.getDate()}`
-    const h = d.getHours(), mn = d.getMinutes()
-    const ampm = h >= 12 ? 'PM' : 'AM'
-    const h12 = h > 12 ? h - 12 : h === 0 ? 12 : h
-    const timeStr = `${h12}:${mn === 0 ? '00' : String(mn).padStart(2,'0')} ${ampm}`
-    const isoDate = `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`
-
-    fetch('/api/send-email', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        type: 'booking-cancellation', to: b.email, name: b.name,
-        service: b.service_name, date: dateStr, time: timeStr,
-        confirmationNumber: b.confirmation_number ?? '',
-      }),
-    }).catch(() => {})
-
-    fetch('/api/notify-waitlist', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ date: isoDate }),
-    }).catch(() => {})
-  }
 
   async function handleCancel(b: Booking) {
     setCancelError(null)
     setCancelling(true)
-    await supabase.from('bookings').update({ status: 'cancelled' }).eq('id', b.id)
-    await sendCancellationEmails(b)
-    fireCalendarDelete(b.google_event_id)
+    try {
+      await cancelBooking(b.id)
+    } catch (e) {
+      setCancelError((e as Error).message)
+      setCancelling(false)
+      return
+    }
     const updated = { ...b, status: 'cancelled' as const }
     setBookings(prev => prev.map(x => x.id === b.id ? updated : x))
     setSelected(updated)
     setCancelling(false)
   }
 
-  async function handleRescheduleConfirm(newDate: Date, newTime: string, fees: SlotFees) {
+  async function handleRescheduleConfirm(newDate: Date, newTime: string, _fees: SlotFees, startsAt: string) {
     const b = rescheduleTarget
     if (!b) return
     setRescheduleSubmitting(true)
 
-    // Parse new time → Date
-    const [tp, period] = newTime.split(' ')
-    const [hh, mm] = tp.split(':').map(Number)
-    let hrs = hh
-    if (period === 'PM' && hh !== 12) hrs += 12
-    if (period === 'AM' && hh === 12) hrs = 0
-    const startsAt = new Date(newDate)
-    startsAt.setHours(hrs, mm, 0, 0)
-
-    // Calculate new price
-    const base     = BASE_PRICES[b.service_name] ?? (parseInt(b.service_price.replace(/\D/g,''), 10) || 0)
-    const extra    = fees.lateNightFee
-    const newPrice = extra > 0 ? `$${base + extra}` : `$${base}`
-    const confNum  = genConfirmationNumber()
-
-    // Create new booking
-    const { data: inserted, error } = await supabase.from('bookings').insert({
-      user_id:          user?.id ?? null,
-      name:             b.name,
-      email:            b.email,
-      phone:            b.phone,
-      service_id:       b.service_id ?? b.service_name.toLowerCase().replace(/\s+/g,'-'),
-      service_name:     b.service_name,
-      service_price:    newPrice,
-      service_duration: b.service_duration,
-      starts_at:        startsAt.toISOString(),
-      status:           'confirmed',
-      confirmation_number: confNum,
-      notes:            b.notes ?? null,
-      late_night_fee:   fees.lateNightFee > 0,
-      last_minute_fee:  false,
-      addons:           b.addons ?? null,
-    }).select('id').single()
-
-    if (error) { console.error('[reschedule insert error]', error); setRescheduleSubmitting(false); return }
-
-    // Cancel old booking
-    await supabase.from('bookings').update({ status: 'cancelled' }).eq('id', b.id)
-
-    // Fire emails
-    sendCancellationEmails(b)
-    const d = startsAt
-    const dateStr = `${DAY_NAMES[d.getDay()]}, ${MONTH_NAMES[d.getMonth()]} ${d.getDate()}`
-    const h12 = hrs > 12 ? hrs - 12 : hrs === 0 ? 12 : hrs
-    const timeStr = `${h12}:${mm === 0 ? '00' : String(mm).padStart(2,'0')} ${hrs >= 12 ? 'PM' : 'AM'}`
-    fetch('/api/send-email', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        type: 'booking-confirmation', to: b.email, name: b.name,
-        service: b.service_name, date: dateStr, time: timeStr,
-        duration: b.service_duration, price: newPrice, confirmationNumber: confNum,
-      }),
-    }).catch(() => {})
-
-    // Google Calendar: delete old, create new
-    fireCalendarDelete(b.google_event_id)
-    if (inserted?.id) {
-      fireCalendarCreate(inserted.id, {
-        service: b.service_name, name: b.name, email: b.email, phone: b.phone,
-        starts_at: startsAt.toISOString(), durationMin: parseDurationMin(b.service_duration),
-        price: newPrice, confirmationNumber: confNum, addons: b.addons, notes: b.notes,
-      })
+    setRescheduleError(null)
+    let saved
+    try {
+      saved = await rescheduleBooking(b.id, startsAt)
+    } catch (e) {
+      setRescheduleError((e as Error).message)
+      setRescheduleSubmitting(false)
+      return
     }
+    const newPrice = saved.service_price
+    const confNum  = saved.confirmation_number ?? ''
 
+    const dateStr = `${DAY_NAMES[newDate.getDay()]}, ${MONTH_NAMES[newDate.getMonth()]} ${newDate.getDate()}`
+    const timeStr = newTime
     // Update local state
     const newBooking: Booking = {
       ...b,
-      id: inserted!.id,
-      starts_at: startsAt.toISOString(),
-      status: 'confirmed',
+      starts_at: saved.starts_at,
       confirmation_number: confNum,
       service_price: newPrice,
-      late_night_fee: fees.lateNightFee > 0,
+      late_night_fee: saved.late_night_fee,
       last_minute_fee: false,
       google_event_id: null,
     }
-    setBookings(prev => [
-      newBooking,
-      ...prev.map(x => x.id === b.id ? { ...x, status: 'cancelled' as const } : x),
-    ])
+    setBookings(prev => prev.map(x => x.id === b.id ? newBooking : x))
     setRescheduleConfirmed({ date: dateStr, time: timeStr, confNum })
     setRescheduleTarget(null)
     setRescheduleSubmitting(false)
@@ -341,13 +238,14 @@ export default function MyBookings() {
                 <p className="mybookings__reschedule-sub">Pick a new date and time below.</p>
               </div>
 
+              {rescheduleError && <p className="mybookings__cancel-error">{rescheduleError}</p>}
               {rescheduleSubmitting ? (
                 <p style={{ textAlign: 'center', padding: '40px 0', fontSize: 13, color: 'rgba(245,244,240,0.4)', letterSpacing: '0.08em' }}>
                   Booking your new slot…
                 </p>
               ) : (
                 <BookDateTimePicker
-                  durationMin={parseDurationMin(rescheduleTarget.service_duration)}
+                  serviceId={rescheduleTarget.service_name}
                   onConfirm={handleRescheduleConfirm}
                 />
               )}
@@ -526,7 +424,7 @@ export default function MyBookings() {
                     <div className="mybookings__modal-actions">
                       <button
                         className="mybookings__modal-reschedule"
-                        onClick={() => { setSelected(null); setRescheduleTarget(selected) }}
+                        onClick={() => { setSelected(null); setRescheduleError(null); setRescheduleTarget(selected) }}
                       >
                         Reschedule →
                       </button>

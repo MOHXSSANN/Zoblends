@@ -1,5 +1,7 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node'
 import Stripe from 'stripe'
+import { connect } from './_lib/app.js'
+import { priceItems } from './_lib/shop.js'
 
 const stripe = new Stripe(process.env.STRIPE_SECRET_KEY!)
 const SITE   = process.env.VITE_SITE_URL || 'https://zoblends.com'
@@ -7,21 +9,17 @@ const SITE   = process.env.VITE_SITE_URL || 'https://zoblends.com'
 export default async function handler(req: VercelRequest, res: VercelResponse) {
   if (req.method !== 'POST') return res.status(405).end()
 
-  const { items, customerEmail } = req.body as {
-    items: { id: string; name: string; price: string; qty: number; image?: string }[]
-    customerEmail?: string
-  }
-
-  if (!items?.length) return res.status(400).json({ error: 'No items' })
+  const { items: cart, customerEmail } = req.body ?? {}
+  const items = await priceItems(connect(), cart)
+  if (typeof items === 'string') return res.status(400).json({ error: items })
 
   const line_items = items.map(item => ({
     price_data: {
       currency: 'cad',
       product_data: {
         name: item.name,
-        ...(item.image ? { images: [`${SITE}${item.image}`] } : {}),
       },
-      unit_amount: Math.round(parseFloat(item.price.replace('$', '')) * 100),
+      unit_amount: item.cents,
     },
     quantity: item.qty,
   }))

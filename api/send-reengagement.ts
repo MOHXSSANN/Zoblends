@@ -1,16 +1,12 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node'
-import { createClient } from '@supabase/supabase-js'
+import { connect, isCron } from './_lib/app.js'
+import { sendEmail } from './_lib/email.js'
 
-const supabase = createClient(
-  process.env.VITE_SUPABASE_URL!,
-  process.env.SUPABASE_SERVICE_ROLE_KEY!,
-)
-
-const SITE         = 'https://zoblends.com'
 const WINDOW_DAYS  = 30
 
 export default async function handler(req: VercelRequest, res: VercelResponse) {
-  if (req.method !== 'GET' && req.method !== 'POST') return res.status(405).end()
+  if (!isCron(req.headers.authorization)) return res.status(401).json({ error: 'unauthorized' })
+  const supabase = connect()
 
   const cutoff = new Date(Date.now() - WINDOW_DAYS * 24 * 3600 * 1000).toISOString()
 
@@ -48,12 +44,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   let sent = 0
   for (const email of toNudge) {
     const name = clients.get(email)!
-    const r = await fetch(`${SITE}/api/send-email`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ type: 're-engagement', to: email, name }),
-    })
-    if (r.ok) {
+    if (await sendEmail({ type: 're-engagement', to: email, name })) {
       await supabase.from('reengagement_log').insert({ email, sent_at: new Date().toISOString() })
       sent++
     }

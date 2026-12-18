@@ -32,7 +32,7 @@ function Calendar({ className, classNames, showOutsideDays = false, ...props }: 
         day_button: cn(
           "w-10 h-10 flex items-center justify-center text-sm font-medium rounded-none transition-colors",
           "text-[rgba(245,244,240,0.8)] hover:bg-[rgba(212,175,55,0.12)] hover:text-[#d4af37]",
-          "group-data-[selected]:text-black group-data-[selected]:font-bold group-data-[selected]:hover:bg-transparent",
+          "group-data-[selected]:text-black group-data-[selected]:font-bold group-data-[selected]:hover:bg-transparent group-data-[selected]:hover:text-black",
           "group-data-[disabled]:text-[rgba(245,244,240,0.15)] group-data-[disabled]:line-through group-data-[disabled]:cursor-not-allowed group-data-[disabled]:hover:bg-transparent group-data-[disabled]:hover:text-[rgba(245,244,240,0.15)]",
           "group-data-[outside]:opacity-0 group-data-[outside]:pointer-events-none",
           "group-data-[today]:after:absolute group-data-[today]:after:bottom-1 group-data-[today]:after:left-1/2 group-data-[today]:after:-translate-x-1/2 group-data-[today]:after:w-1 group-data-[today]:after:h-1 group-data-[today]:after:rounded-full group-data-[today]:after:bg-[#d4af37] relative"

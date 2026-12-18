@@ -7,7 +7,13 @@ const SUPABASE_ANON_KEY = process.env.VITE_SUPABASE_ANON_KEY!
 const GOOGLE_CLIENT_SECRET = process.env.GOOGLE_CLIENT_SECRET!
 
 export default async function handler(req: VercelRequest, res: VercelResponse) {
-  const { code, error } = req.query
+  const { code, error, state } = req.query
+  const expected = req.cookies?.oauth_state
+  res.setHeader('Set-Cookie', 'oauth_state=; Path=/api/auth; Max-Age=0; Secure; HttpOnly; SameSite=Lax')
+  res.setHeader('Cache-Control', 'no-store')
+
+  // Without this, someone could trick a visitor into being signed in to an account that is not theirs.
+  if (!expected || state !== expected) return res.redirect(`${SITE_URL}/?auth_error=true`)
 
   if (error || !code || typeof code !== 'string') {
     return res.redirect(`${SITE_URL}/?auth_error=true`)

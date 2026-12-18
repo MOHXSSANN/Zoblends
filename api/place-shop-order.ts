@@ -1,50 +1,30 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node'
-import { createClient } from '@supabase/supabase-js'
+import { connect } from './_lib/app.js'
+import { priceItems } from './_lib/shop.js'
 
 export default async function handler(req: VercelRequest, res: VercelResponse) {
   if (req.method !== 'POST') return res.status(405).end()
-
-  const { items, name, email } = req.body as {
-    items: { id: string; name: string; price: string; qty: number }[]
-    name?: string
-    email?: string
-  }
-
-  if (!items?.length) return res.status(400).json({ error: 'No items' })
-
-  const total_cents = items.reduce((sum, i) => {
-    return sum + parseInt(i.price.replace(/\D/g, ''), 10) * 100 * i.qty
-  }, 0)
-
-  const sb = createClient(
-    process.env.VITE_SUPABASE_URL!,
-    process.env.SUPABASE_SERVICE_ROLE_KEY!,
-  )
-
-  const { data: order, error } = await sb.from('shop_orders').insert({
-    customer_email: email ?? null,
-    customer_name:  name  ?? null,
-    items,
-    total_cents,
-    status: 'pending',
-  }).select('id').single()
-
-  if (error) return res.status(500).json({ error: error.message })
-
-  // Decrement stock for each item
-  for (const item of items) {
-    const { data: prod } = await sb
-      .from('products')
-      .select('stock')
-      .eq('id', item.id)
-      .single()
-    if (prod) {
-      await sb
-        .from('products')
-        .update({ stock: Math.max(0, prod.stock - item.qty) })
-        .eq('id', item.id)
+  try {
+    const { items, name, email } = req.body ?? {}
+    if (typeof email !== 'string' || email.length > 254 || !/^\S+@\S+\.\S+$/.test(email)) {
+      return res.status(400).json({ error: 'A valid email is required.' })
     }
-  }
+    const db = connect()
+    const priced = await priceItems(db, items)
+    if (typeof priced === 'string') return res.status(400).json({ error: priced })
 
-  return res.json({ ok: true, orderId: order.id })
+    const total_cents = priced.reduce((sum, i) => sum + i.cents * i.qty, 0)
+    const { error } = await db.from('shop_orders').insert({
+      customer_email: email,
+      customer_name: typeof name === 'string' ? name.trim().slice(0, 120) || null : null,
+      items: priced.map(({ id, name, price, qty }) => ({ id, name, price, qty })),
+      total_cents,
+      status: 'pending',
+    })
+    if (error) throw error
+    return res.json({ total_cents })
+  } catch (e) {
+    console.error('[place-shop-order]', e)
+    return res.status(500).json({ error: 'Your order could not be placed. Please try again.' })
+  }
 }

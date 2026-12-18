@@ -3,7 +3,6 @@ import { Link, useLocation } from 'react-router-dom'
 import { motion, AnimatePresence } from 'framer-motion'
 import { useCart } from '../../lib/CartContext'
 import { useAuth } from '../../lib/AuthContext'
-import { supabase } from '../../lib/supabase'
 import { PRODUCTS } from '../../lib/products'
 import './Navbar.css'
 
@@ -38,22 +37,17 @@ export default function Navbar() {
     const email = user?.email || orderEmail
     if (!email) return
     setPlacingOrder(true)
-    const total_cents = Math.round(total * 100)
-    const snapshot = total
-    const { error } = await supabase.from('shop_orders').insert({
-      customer_email: email,
-      customer_name:  name  || null,
-      items,
-      total_cents,
-      status: 'pending',
-    })
-    if (error) {
-      console.error('[shop_orders insert]', error)
-      alert(`Order failed: ${error.message}`)
+    const res = await fetch('/api/place-shop-order', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name, email, items: items.map(i => ({ id: i.id, qty: i.qty })) }),
+    }).catch(() => null)
+    const data = await res?.json().catch(() => null)
+    if (!res?.ok || !data) {
+      alert(data?.error ?? 'Your order could not be placed. Please try again.')
       setPlacingOrder(false)
       return
     }
-    setOrderTotal(snapshot)
+    setOrderTotal(data.total_cents / 100)
     clear()
     setOrderStep('placed')
     setPlacingOrder(false)

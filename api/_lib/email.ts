@@ -1,10 +1,7 @@
-import type { VercelRequest, VercelResponse } from '@vercel/node'
-
-const RESEND_API_KEY = process.env.RESEND_API_KEY!
 const FROM          = 'Zoblends <bookings@zoblends.com>'
 const ADMIN_EMAILS  = ['mo.hxssan360@gmail.com', 'zawadsamin@gmail.com']
 
-type EmailType =
+export type EmailType =
   | { type: 'booking-confirmation';  to: string; name: string; service: string; date: string; time: string; duration: string; price: string; confirmationNumber: string }
   | { type: 'booking-cancellation';  to: string; name: string; service: string; date: string; time: string; confirmationNumber: string }
   | { type: 'review-request';        to: string; name: string; service: string; date: string }
@@ -229,72 +226,82 @@ function reEngagementHtml(d: Extract<EmailType, { type: 're-engagement' }>) {
   `)
 }
 
-// ─── Handler ──────────────────────────────────────────────────────────────────
+// ─── Sending ──────────────────────────────────────────────────────────────────
 
-export default async function handler(req: VercelRequest, res: VercelResponse) {
-  if (req.method !== 'POST') return res.status(405).end()
+const ENTITIES: Record<string, string> = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }
 
-  const data = req.body as EmailType
+/** Names and notes are typed by customers, so they must never be treated as HTML. */
+function escapeFields(data: EmailType): EmailType {
+  return Object.fromEntries(Object.entries(data).map(([k, v]) =>
+    [k, typeof v === 'string' ? v.replace(/[&<>"']/g, c => ENTITIES[c]) : v])) as EmailType
+}
+
+/** Sends one email. Returns false, and logs why, if it could not be sent. */
+export async function sendEmail(data: EmailType): Promise<boolean> {
+  const safe = escapeFields(data)
   let subject = ''
   let html    = ''
-  let to      = ''
+  let to: string[] = []
 
   switch (data.type) {
     case 'booking-confirmation':
       subject = `Confirmed: ${data.service} on ${data.date} · ${data.confirmationNumber}`
-      html    = bookingConfirmationHtml(data)
-      to      = data.to
+      html    = bookingConfirmationHtml(safe as Extract<EmailType, { type: 'booking-confirmation' }>)
+      to      = [data.to]
       break
     case 'booking-cancellation':
       subject = `Cancelled: ${data.service} on ${data.date} · ${data.confirmationNumber}`
-      html    = bookingCancellationHtml(data)
-      to      = data.to
+      html    = bookingCancellationHtml(safe as Extract<EmailType, { type: 'booking-cancellation' }>)
+      to      = [data.to]
       break
     case 'review-request':
       subject = `How was the cut, ${data.name.split(' ')[0]}? Leave us a review.`
-      html    = reviewRequestHtml(data)
-      to      = data.to
+      html    = reviewRequestHtml(safe as Extract<EmailType, { type: 'review-request' }>)
+      to      = [data.to]
       break
     case 'receipt-and-review':
       subject = `Receipt + Thank You · ${data.confirmationNumber}`
-      html    = receiptAndReviewHtml(data)
-      to      = data.to
+      html    = receiptAndReviewHtml(safe as Extract<EmailType, { type: 'receipt-and-review' }>)
+      to      = [data.to]
       break
     case 'no-show-warning':
       subject = `Missed appointment: ${data.date}`
-      html    = noShowWarningHtml(data)
-      to      = data.to
+      html    = noShowWarningHtml(safe as Extract<EmailType, { type: 'no-show-warning' }>)
+      to      = [data.to]
       break
     case 'waitlist-spot-open':
       subject = `A spot opened up on ${data.date} at Zoblends`
-      html    = waitlistSpotHtml(data)
-      to      = data.to
+      html    = waitlistSpotHtml(safe as Extract<EmailType, { type: 'waitlist-spot-open' }>)
+      to      = [data.to]
       break
     case 'booking-reminder':
-      subject = `Reminder: ${data.service} tomorrow at ${data.time} · ${data.confirmationNumber}`
-      html    = bookingReminderHtml(data)
-      to      = data.to
+      subject = `Reminder: ${data.service} ${data.hoursUntil <= 4 ? 'today' : 'tomorrow'} at ${data.time} · ${data.confirmationNumber}`
+      html    = bookingReminderHtml(safe as Extract<EmailType, { type: 'booking-reminder' }>)
+      to      = [data.to]
       break
     case 'admin-new-booking':
       subject = `New booking: ${data.name} · ${data.service} · ${data.date}`
-      html    = adminNewBookingHtml(data)
-      to      = ADMIN_EMAILS.join(',')
+      html    = adminNewBookingHtml(safe as Extract<EmailType, { type: 'admin-new-booking' }>)
+      to      = ADMIN_EMAILS
       break
     case 're-engagement':
       subject = `Hey ${data.name.split(' ')[0]}, it's been a while — book your next cut`
-      html    = reEngagementHtml(data)
-      to      = data.to
+      html    = reEngagementHtml(safe as Extract<EmailType, { type: 're-engagement' }>)
+      to      = [data.to]
       break
-    default:
-      return res.status(400).json({ error: 'unknown type' })
   }
 
-  const r = await fetch('https://api.resend.com/emails', {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${RESEND_API_KEY}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ from: FROM, to: to.split(','), subject, html }),
-  })
-
-  const body = await r.json()
-  return res.status(r.ok ? 200 : 500).json(body)
+  try {
+    const r = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${process.env.RESEND_API_KEY}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ from: FROM, to, subject: subject.replace(/[\r\n]+/g, ' ').slice(0, 200), html }),
+      signal: AbortSignal.timeout(8000),
+    })
+    if (!r.ok) console.error(`[email] ${data.type} failed:`, r.status, await r.text())
+    return r.ok
+  } catch (e) {
+    console.error(`[email] ${data.type} failed:`, (e as Error).message)
+    return false
+  }
 }

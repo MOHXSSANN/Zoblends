@@ -143,9 +143,6 @@ export default function AdminFinance() {
   }
 
   if (loading) return <div className="af__loading">Loading…</div>
-  // DEBUG — remove after confirming
-  console.log('[Finance] shopOrders:', shopOrders, 'shopRev:', shopRev, 'bookingRev:', bookingRev)
-
   return (
     <>
       <Helmet><title>Finance | Zoblends</title></Helmet>
